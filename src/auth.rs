@@ -7,7 +7,7 @@ use crate::{
 use axum::{
     Json,
     extract::{Query, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
 };
@@ -218,11 +218,43 @@ fn authenticate_with_config(
     password: &str,
 ) -> Result<String, String> {
     for user in &config.users {
-        if user.username == username && user.password == password {
+        if user.username == username && constant_time_eq(&user.password, password) {
             return Ok(user.data_dir.clone());
         }
     }
     Err("Invalid username or password".to_string())
+}
+
+/// Compares two secrets in time that does not depend on where they differ. Both are hashed
+/// first, so their lengths do not leak either.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    use sha2::Digest;
+    let (a, b) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Whether the browser reached fleabox over HTTPS. Fleabox itself only speaks plain HTTP, so
+/// this means a TLS-terminating reverse proxy that says so in `X-Forwarded-Proto` or
+/// `Forwarded`. Trusting these headers is safe here: a forged one can only make the session
+/// cookies stricter (`Secure`), never weaker.
+pub(crate) fn request_is_https(headers: &HeaderMap) -> bool {
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    let forwarded = headers
+        .get("forwarded")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|first| {
+            first
+                .split(';')
+                .any(|pair| pair.trim().to_ascii_lowercase().replace('"', "") == "proto=https")
+        })
+        .unwrap_or(false);
+    forwarded_proto || forwarded
 }
 
 fn get_user_from_header(username: &str) -> Result<(), String> {
@@ -626,6 +658,7 @@ pub(crate) async fn login_page(
 
 pub(crate) async fn login_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     jar: CookieJar,
     Json(login_req): Json<LoginRequest>,
 ) -> Result<(CookieJar, StatusCode), ErrorResponse> {
@@ -712,10 +745,15 @@ pub(crate) async fn login_handler(
         store.insert(token.clone(), token_info);
     }
 
+    // Behind an HTTPS proxy, mark the cookies Secure so the browser never sends the session
+    // token over plain HTTP (e.g. after following an http:// link to the same host).
+    let secure = request_is_https(&headers);
+
     // Set authentication cookie
     let cookie = Cookie::build(("fleabox_token", token))
         .path("/")
         .http_only(true)
+        .secure(secure)
         .same_site(SameSite::Lax)
         .max_age(time::Duration::hours(8));
 
@@ -724,6 +762,7 @@ pub(crate) async fn login_handler(
     // set username cookie for client-side use (not http-only)
     let username_cookie = Cookie::build(("fleabox_username", login_req.username))
         .path("/")
+        .secure(secure)
         .same_site(SameSite::Lax)
         .max_age(time::Duration::hours(8));
 
@@ -734,6 +773,7 @@ pub(crate) async fn login_handler(
 
 pub(crate) async fn logout_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     jar: CookieJar,
 ) -> (CookieJar, Redirect) {
     // Extract token from cookie (if present) and remove from store
@@ -746,8 +786,9 @@ pub(crate) async fn logout_handler(
     }
 
     // Remove both authentication cookies
-    let jar = jar.remove(Cookie::build(("fleabox_token", "")).path("/"));
-    let jar = jar.remove(Cookie::build(("fleabox_username", "")).path("/"));
+    let secure = request_is_https(&headers);
+    let jar = jar.remove(Cookie::build(("fleabox_token", "")).path("/").secure(secure));
+    let jar = jar.remove(Cookie::build(("fleabox_username", "")).path("/").secure(secure));
 
     // Redirect based on auth mode
     // In dev mode, redirect to homepage (no auth required)
@@ -938,7 +979,7 @@ mod tests {
         let jar = jar.add(Cookie::new("fleabox_token", token));
 
         // Call logout handler
-        let (_, _) = logout_handler(State(state.clone()), jar).await;
+        let (_, _) = logout_handler(State(state.clone()), HeaderMap::new(), jar).await;
 
         // Verify token was removed from store
         let store = state.token_store.read().unwrap();
@@ -956,7 +997,7 @@ mod tests {
         let jar = jar.add(Cookie::new("fleabox_username", "testuser"));
 
         // Call logout handler
-        let (result_jar, _) = logout_handler(State(state), jar).await;
+        let (result_jar, _) = logout_handler(State(state), HeaderMap::new(), jar).await;
 
         // Verify cookies were removed (checking for removal cookies)
         let token_cookie = result_jar.get("fleabox_token");
@@ -973,7 +1014,7 @@ mod tests {
         let jar = CookieJar::new();
 
         // Call logout handler
-        let (_, redirect) = logout_handler(State(state), jar).await;
+        let (_, redirect) = logout_handler(State(state), HeaderMap::new(), jar).await;
 
         // Verify redirect to "/login" (since dev_mode is false)
         let response = redirect.into_response();
@@ -989,7 +1030,7 @@ mod tests {
         let jar = CookieJar::new();
 
         // Call logout handler without any cookies
-        let (result_jar, redirect) = logout_handler(State(state), jar).await;
+        let (result_jar, redirect) = logout_handler(State(state), HeaderMap::new(), jar).await;
 
         // Should still succeed and redirect
         let response = redirect.into_response();
@@ -1013,7 +1054,7 @@ mod tests {
         let jar = jar.add(Cookie::new("fleabox_token", token));
 
         // Call logout handler
-        let (_, redirect) = logout_handler(State(state.clone()), jar).await;
+        let (_, redirect) = logout_handler(State(state.clone()), HeaderMap::new(), jar).await;
 
         // Should still succeed
         let response = redirect.into_response();
@@ -1040,7 +1081,7 @@ mod tests {
         let jar = jar.add(Cookie::new("fleabox_token", token));
 
         // Call logout handler first time
-        let (_jar1, _) = logout_handler(State(state.clone()), jar).await;
+        let (_jar1, _) = logout_handler(State(state.clone()), HeaderMap::new(), jar).await;
 
         // Verify token was removed
         {
@@ -1051,7 +1092,7 @@ mod tests {
         // Call logout handler second time with same cookie
         let jar2 = CookieJar::new();
         let jar2 = jar2.add(Cookie::new("fleabox_token", token));
-        let (_, redirect) = logout_handler(State(state), jar2).await;
+        let (_, redirect) = logout_handler(State(state), HeaderMap::new(), jar2).await;
 
         // Should still succeed
         let response = redirect.into_response();
@@ -1080,7 +1121,7 @@ mod tests {
         let jar = CookieJar::new();
 
         // Call logout handler
-        let (_, redirect) = logout_handler(State(state), jar).await;
+        let (_, redirect) = logout_handler(State(state), HeaderMap::new(), jar).await;
 
         // Verify redirect to "/" in dev mode
         let response = redirect.into_response();
@@ -1088,5 +1129,102 @@ mod tests {
 
         let location = response.headers().get("location").unwrap();
         assert_eq!(location, "/");
+    }
+
+    #[test]
+    fn test_request_is_https() {
+        let with = |name: &'static str, value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            request_is_https(&headers)
+        };
+        assert!(!request_is_https(&HeaderMap::new()));
+        assert!(with("x-forwarded-proto", "https"));
+        assert!(with("x-forwarded-proto", "HTTPS"));
+        assert!(with("x-forwarded-proto", "https, http"));
+        assert!(!with("x-forwarded-proto", "http"));
+        assert!(!with("x-forwarded-proto", "http, https"));
+        assert!(with("forwarded", "for=192.0.2.60;proto=https;by=203.0.113.43"));
+        assert!(with("forwarded", "proto=\"https\""));
+        assert!(!with("forwarded", "for=192.0.2.60;proto=http"));
+    }
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq("changeme123", "changeme123"));
+        assert!(!constant_time_eq("changeme123", "changeme124"));
+        assert!(!constant_time_eq("changeme123", "changeme12"));
+        assert!(!constant_time_eq("", "x"));
+        assert!(constant_time_eq("", ""));
+    }
+
+    /// Logs `alice` in through `login_handler`, encrypting the password the way the login page
+    /// does, and returns the response cookies by name.
+    async fn login_alice(headers: HeaderMap) -> HashMap<String, Cookie<'static>> {
+        use base64::{Engine as _, engine::general_purpose};
+        use rand::rngs::OsRng;
+
+        let mut state = create_test_app_state();
+        state.config = Some(Arc::new(Config {
+            users: vec![crate::cli::UserConfig {
+                username: "alice".to_string(),
+                password: "changeme123".to_string(),
+                data_dir: "/tmp/alice".to_string(),
+            }],
+        }));
+        let public_key = state.rsa_private_key.as_ref().unwrap().to_public_key();
+        let encrypted = public_key
+            .encrypt(&mut OsRng, Oaep::new::<Sha256>(), b"changeme123")
+            .unwrap();
+        let request = LoginRequest {
+            username: "alice".to_string(),
+            encrypted_password: general_purpose::STANDARD.encode(encrypted),
+        };
+
+        let (jar, status) = login_handler(State(state), headers, CookieJar::new(), Json(request))
+            .await
+            .unwrap_or_else(|_| panic!("login failed"));
+        assert_eq!(status, StatusCode::OK);
+        jar.iter()
+            .map(|c| (c.name().to_string(), c.clone().into_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_login_cookies_are_secure_behind_https_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        let cookies = login_alice(headers).await;
+        assert_eq!(cookies["fleabox_token"].secure(), Some(true));
+        assert_eq!(cookies["fleabox_token"].http_only(), Some(true));
+        assert_eq!(cookies["fleabox_username"].secure(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_login_cookies_work_over_plain_http() {
+        // Without an HTTPS proxy a Secure cookie would never come back, so login would break.
+        let cookies = login_alice(HeaderMap::new()).await;
+        assert_ne!(cookies["fleabox_token"].secure(), Some(true));
+        assert_ne!(cookies["fleabox_username"].secure(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_logout_removal_cookies_are_secure_behind_https_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        // A jar parsed from the request, as axum builds it, so removals show up in the response.
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert("cookie", "fleabox_token=t".parse().unwrap());
+        let jar = CookieJar::from_headers(&request_headers);
+        let (jar, _) = logout_handler(State(create_test_app_state()), headers, jar).await;
+        let response = jar.into_response();
+        let removal = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .find(|v| v.starts_with("fleabox_token="))
+            .unwrap();
+        assert!(removal.contains("Secure"), "{removal}");
     }
 }

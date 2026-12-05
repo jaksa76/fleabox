@@ -216,6 +216,11 @@ async fn main() {
     }
     if auth_type == AuthType::Pam || auth_type == AuthType::Config {
         println!("Password encryption: RSA-2048 with OAEP");
+        println!(
+            "Note: fleabox speaks plain HTTP. Beyond localhost, serve it behind an HTTPS reverse \
+             proxy (see README, \"Serving over HTTPS\"): the RSA layer does not stop an attacker \
+             who can modify traffic, and session cookies travel unencrypted without TLS."
+        );
     }
 
     axum::serve(listener, app).await.unwrap();
