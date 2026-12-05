@@ -58,9 +58,11 @@ The binary is built with **Axum** (async web framework) on **Tokio**. The router
 ### Auth Modes (`src/auth.rs`)
 
 Three modes selectable via `--auth` flag:
-1. **PAM** (default) — System user login via PAM, requires root. RSA-2048 (OAEP) encrypts passwords client-to-server.
-2. **Config** — Standalone user/password file (`config.json`). No root required.
+1. **PAM** (default) — System user login via PAM, requires root.
+2. **Config** — Standalone user/password file (`config.json`). No root required. Passwords are compared in constant time (`constant_time_eq`).
 3. **None** — Trusts `X-Remote-User` header from a reverse proxy.
+
+In PAM and Config modes the login page RSA-2048 (OAEP) encrypts the password client-to-server. That only stops passive eavesdroppers on plain HTTP; real protection is the HTTPS reverse proxy fleabox is meant to run behind (README, "Serving over HTTPS"). `request_is_https` reads `X-Forwarded-Proto`/`Forwarded`, and login/logout mark cookies `Secure` when it is true (a forged header only makes cookies stricter). Keep cookies non-Secure on plain HTTP, or browsers drop them and login breaks.
 
 Session tokens are stored in an `Arc<RwLock<HashMap>>` with 8-hour expiry.
 

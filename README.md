@@ -102,6 +102,28 @@ Data is stored in `~<username>/.local/share/fleabox/<app-id>/data/` where `<user
 
 **Security note:** Only use this mode when fleabox is behind a properly configured reverse proxy. Never expose it directly to the internet with `--auth=none`.
 
+### Serving over HTTPS
+
+Fleabox itself speaks plain HTTP. Anywhere beyond `localhost`, put it behind a reverse proxy that terminates HTTPS. With PAM, the login password is your Linux account password.
+
+The login page encrypts the password with an RSA key before sending it, but that is no substitute for TLS:
+
+- Over plain HTTP, anyone who can modify traffic can swap the page's key or script and read the password.
+- The session cookie travels unencrypted.
+- Recorded traffic could be decrypted later, since quantum computers are expected to break RSA. A TLS proxy with post-quantum key exchange (X25519MLKEM768, which current Caddy uses by default) protects against that.
+
+For example, with [Caddy](https://caddyserver.com), which gets a certificate automatically:
+
+```
+fleabox.example.com {
+    reverse_proxy localhost:3000
+}
+```
+
+On Coolify or any other platform with a TLS proxy, point a domain at port 3000.
+
+When the proxy sets `X-Forwarded-Proto: https` (Caddy and Traefik, and so Coolify, do by default; nginx needs `proxy_set_header X-Forwarded-Proto $scheme;`), fleabox marks its session cookies `Secure`, so browsers never send them over plain HTTP.
+
 
 ## Developing Fleabox Apps
 
